@@ -1,0 +1,210 @@
+"""Core logic of the Mohawk Valley heat risk page.
+
+No Streamlit in this file, so the logic can be tested alone.
+Everything here follows the notebook (cells 43 to 48): same features, same cut points
+(they are read from final_files/settings.json), same stress rule.
+"""
+import io
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import requests
+import xgboost as xgb
+from pandas.tseries.holiday import USFederalHolidayCalendar
+
+PREV_API = "https://previous-runs-api.open-meteo.com/v1/forecast"
+LIVE_API = "https://api.open-meteo.com/v1/forecast"
+NYISO_URL = "https://mis.nyiso.com/public/csv/palIntegrated/{day}palIntegrated.csv"
+ZONE = "MHK VL"
+TIMEZONE = "America/New_York"
+LEVELS = ["Low", "Moderate", "High", "Extreme"]
+
+
+@dataclass
+class Assets:
+    cfg: dict               # settings.json: features, cut points, correction rules
+    d1: xgb.XGBRegressor    # model for tomorrow (weather + calendar + past load)
+    nh: xgb.XGBRegressor    # model for days 2 to 7 (weather + calendar)
+    peaks: np.ndarray       # sorted summer peaks 2018 to 2024, to turn MW into stress
+    tracts: pd.DataFrame    # vulnerability of each census tract
+    counties: pd.DataFrame  # vulnerability of each county (population weighted)
+    history: pd.Series      # daily peak load, date -> MW (for replay and for the lags)
+    holidays: set           # US federal holidays
+
+
+def load_assets(folder):
+    folder = Path(folder)
+    cfg = json.loads((folder / "settings.json").read_text())
+    d1 = xgb.XGBRegressor()
+    d1.load_model(str(folder / "final_nextday_model.json"))
+    nh = xgb.XGBRegressor()
+    nh.load_model(str(folder / "final_weather_model.json"))
+    history = (pd.read_csv(folder / "daily_peak_load.csv", parse_dates=["date"])
+               .set_index("date")["peak_load"].sort_index())
+    holidays = set(pd.to_datetime(USFederalHolidayCalendar().holidays(start="2018-01-01", end="2031-12-31")))
+    return Assets(cfg=cfg, d1=d1, nh=nh,
+                  peaks=np.load(folder / "all_peaks.npy"),
+                  tracts=pd.read_csv(folder / "vulnerability_tracts.csv"),
+                  counties=pd.read_csv(folder / "county_table.csv", index_col=0),
+                  history=history, holidays=holidays)
+
+
+# ---------- stress and level ----------
+def stress_of_load(mw, peaks):
+    """Share of the 2018 to 2024 summer peaks that are lower than or equal to this load (same as the notebook)."""
+    return np.searchsorted(peaks, mw, side="right") / len(peaks)
+
+
+def level_of(stress, cfg):
+    if pd.isna(stress):
+        return "Off season"
+    return str(pd.cut([stress], bins=[-0.01, cfg["moderate_line"], cfg["warning_line"], cfg["extreme_line"], 1.0],
+                      labels=LEVELS)[0])
+
+
+# ---------- weather ----------
+def fetch_hourly(url, hourly, lat, lon, **extra):
+    params = {"latitude": lat, "longitude": lon, "hourly": hourly,
+              "temperature_unit": "fahrenheit", "timezone": TIMEZONE, **extra}
+    r = requests.get(url, params=params, timeout=120)
+    r.raise_for_status()
+    h = pd.DataFrame(r.json()["hourly"])
+    h["date"] = pd.to_datetime(h["time"]).dt.floor("D")
+    return h
+
+
+def daily_weather(h, temp_col, dew_col, cfg):
+    g = h.groupby("date")
+    out = pd.DataFrame({"temp_max": g[temp_col].max(), "temp_min": g[temp_col].min(),
+                        "dew_point": g[dew_col].mean()})
+    out["cdd"] = (out["temp_max"] - cfg["balance_point"]).clip(lower=0)
+    return out
+
+
+def add_calendar(df, holidays):
+    df["is_weekend"] = (df.index.dayofweek >= 5).astype(int)
+    df["is_holiday"] = [int(day in holidays) for day in df.index]
+    df["day_of_week"] = df.index.dayofweek
+    df["month"] = df.index.month
+    return df
+
+
+# ---------- live load from NYISO ----------
+def fetch_nyiso_recent(end_day, days_back=40, get=None):
+    """Daily peak load (MW) of the Mohawk Valley zone for the last days, complete days only."""
+    get = get or requests.get
+    rows = []
+    for day in pd.date_range(end=pd.Timestamp(end_day), periods=days_back):
+        r = get(NYISO_URL.format(day=day.strftime("%Y%m%d")), timeout=30)
+        if r.status_code != 200:
+            continue
+        df = pd.read_csv(io.StringIO(r.text))
+        df = df[df["Name"] == ZONE]
+        if df.empty:
+            continue
+        ts = pd.to_datetime(df["Time Stamp"])
+        rows.append(pd.DataFrame({"date": ts.dt.normalize().values, "load": df["Integrated Load"].astype(float).values}))
+    if not rows:
+        raise RuntimeError("no NYISO load files could be read")
+    g = pd.concat(rows).groupby("date")["load"].agg(["max", "count"])
+    return g.loc[g["count"] >= 23, "max"].rename("peak_load")
+
+
+# ---------- the 7 day forecast ----------
+def recent_bias(assets, h_prev, d, load_series):
+    """Average error (actual minus predicted) of the last days, for one lead. Same rule as notebook cell 46."""
+    cfg = assets.cfg
+    w = add_calendar(daily_weather(h_prev, f"temperature_2m_previous_day{d}", f"dew_point_2m_previous_day{d}", cfg),
+                     assets.holidays)
+    w = w[w["month"].isin(cfg["summer_months"]) & w.index.isin(load_series.index)]
+    if d == 1:
+        w["load_yesterday"] = [load_series.get(day - pd.Timedelta(days=1), np.nan) for day in w.index]
+        w["load_lastweek"] = [load_series.get(day - pd.Timedelta(days=7), np.nan) for day in w.index]
+        model, cols = assets.d1, cfg["d1_features"]
+    else:
+        model, cols = assets.nh, cfg["nh_features"]
+    w = w.dropna(subset=cols)
+    if len(w) < cfg["bias_min_days"]:
+        return 0.0, len(w)
+    err = load_series.reindex(w.index).values - model.predict(w[cols])
+    return float(err.mean()), len(w)
+
+
+def run_forecast(assets, issue_day, load_series, live, fetcher=fetch_hourly):
+    """Forecast the 7 days after issue_day (the last complete load day).
+
+    Returns a dict with status "ok", "off_season" or "weather_missing".
+    live=True uses today's weather forecast; live=False replays a past date with the 'previous runs' forecasts.
+    """
+    cfg = assets.cfg
+    lat, lon = cfg["weather_lat"], cfg["weather_lon"]
+    L = pd.Timestamp(issue_day).normalize()
+
+    # season guard: the models were trained on May to September only
+    if L.month not in cfg["summer_months"]:
+        return {"status": "off_season", "L": L}
+
+    targets = [L + pd.Timedelta(days=k) for k in range(1, 8)]
+    try:
+        if live:
+            h = fetcher(LIVE_API, "temperature_2m,dew_point_2m", lat, lon, past_days=2, forecast_days=8)
+            wx = daily_weather(h, "temperature_2m", "dew_point_2m", cfg).reindex(targets)
+        else:
+            hv = ",".join(f"{v}_previous_day{k}" for k in range(1, 8) for v in ("temperature_2m", "dew_point_2m"))
+            h = fetcher(PREV_API, hv, lat, lon, start_date=targets[0].strftime("%Y-%m-%d"),
+                        end_date=targets[-1].strftime("%Y-%m-%d"))
+            wx = pd.concat([daily_weather(h, f"temperature_2m_previous_day{k}", f"dew_point_2m_previous_day{k}", cfg)
+                            .loc[[T]] for k, T in enumerate(targets, 1)])
+    except (KeyError, ValueError):
+        return {"status": "weather_missing", "L": L}
+    if wx[["temp_max", "temp_min", "dew_point"]].isna().any().any():
+        return {"status": "weather_missing", "L": L}
+    wx = add_calendar(wx, assets.holidays)
+    wx["lead"] = range(1, 8)
+
+    # recent errors for the correction (leads in settings, 1 to 3)
+    hp = ",".join(f"{v}_previous_day{k}" for k in (1, 2, 3) for v in ("temperature_2m", "dew_point_2m"))
+    start = (L - pd.Timedelta(days=cfg["bias_lookback_days"] - 1)).strftime("%Y-%m-%d")
+    h_prev = fetcher(PREV_API, hp, lat, lon, start_date=start, end_date=L.strftime("%Y-%m-%d"))
+    corr = {}
+    for d in cfg["bias_correction_leads"]:
+        corr[d] = recent_bias(assets, h_prev, d, load_series)
+
+    # predictions
+    preds = []
+    for T, row in wx.iterrows():
+        if row["lead"] == 1:
+            x = wx.loc[[T]].copy()
+            x["load_yesterday"] = load_series.get(T - pd.Timedelta(days=1), np.nan)
+            x["load_lastweek"] = load_series.get(T - pd.Timedelta(days=7), np.nan)
+            preds.append(float(assets.d1.predict(x[cfg["d1_features"]])[0]))
+        else:
+            preds.append(float(assets.nh.predict(wx.loc[[T], cfg["nh_features"]])[0]))
+    wx["pred_load"] = preds
+    wx["correction"] = [corr.get(l, (0.0, 0))[0] for l in wx["lead"]]
+    wx["final_load"] = wx["pred_load"] + wx["correction"]
+
+    # days after September are outside what the models know, so they get no stress
+    in_season = wx.index.month.isin(cfg["summer_months"])
+    wx["stress"] = np.where(in_season, stress_of_load(wx["final_load"].values, assets.peaks), np.nan)
+    wx["level"] = [level_of(s, cfg) for s in wx["stress"]]
+    wx["note"] = np.where(wx["lead"].isin(cfg["outlook_leads"]), "outlook", "")
+    wx.loc[~in_season, "note"] = "outside season"
+    if not live:
+        wx["real_load"] = [load_series.get(T, np.nan) for T in wx.index]
+        wx["real_stress"] = [stress_of_load(v, assets.peaks) if pd.notna(v) else np.nan for v in wx["real_load"]]
+        wx["real_level"] = [level_of(s, cfg) if pd.notna(s) else "" for s in wx["real_stress"]]
+    return {"status": "ok", "L": L, "wx": wx, "corrections": corr}
+
+
+# ---------- risk = stress x vulnerability ----------
+def county_risk(assets, stress):
+    return (assets.counties["vuln_weighted"] * stress).rename("risk")
+
+
+def tract_risk(assets, stress, top=10):
+    t = assets.tracts.assign(risk=stress * assets.tracts["vulnerability"])
+    return t.sort_values("risk", ascending=False).head(top)

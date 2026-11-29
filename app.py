@@ -1,0 +1,198 @@
+"""Mohawk Valley heat and health risk page (Streamlit).
+
+Risk = demand stress (how hard the grid is pushed) x vulnerability (how hard heat hits people).
+Public data only: NYISO load, Open-Meteo weather, US Census ACS.
+"""
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+import core
+
+st.set_page_config(page_title="Mohawk Valley Heat and Health Risk", layout="wide")
+
+FILES = Path(__file__).parent / "final_files"
+LEVEL_COLORS = {"Low": "#d9f2d9", "Moderate": "#fff3b0", "High": "#ffd1a1", "Extreme": "#ff9c9c"}
+
+
+@st.cache_resource
+def get_assets():
+    return core.load_assets(FILES)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_hourly(url, hourly, lat, lon, **extra):
+    return core.fetch_hourly(url, hourly, lat, lon, **extra)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_recent_load(end_day):
+    return core.fetch_nyiso_recent(end_day)
+
+
+def level_style(value):
+    return f"background-color: {LEVEL_COLORS.get(value, 'white')}; color: black"
+
+
+A = get_assets()
+cfg = A.cfg
+today = pd.Timestamp.now(tz=core.TIMEZONE).tz_localize(None).normalize()
+season_now = today.month in cfg["summer_months"]
+
+# ---------- header ----------
+st.title("Heat, Power and People at Risk")
+st.caption("Mohawk Valley region: Oneida, Herkimer and Otsego counties, New York. "
+           "Risk = grid stress x how vulnerable people are. Public data only.")
+
+if season_now:
+    st.success("It is heat season (May to September). The live forecast is available.")
+else:
+    st.info("It is winter now. This tool is mainly for hot days (May to September), when air conditioners push the "
+            "electricity grid hard. So the live forecast is switched off. You can still see how it works on a past "
+            "summer date below.")
+
+# ---------- sidebar ----------
+with st.sidebar:
+    st.header("What do you want to see?")
+    mode = st.radio("Mode", ["Past summer date (replay)", "Live forecast"], index=1 if season_now else 0)
+    replay_date = None
+    if mode.startswith("Past"):
+        hist = A.history
+        ok_days = hist.index[(hist.index >= "2025-05-01") & hist.index.month.isin(cfg["summer_months"])]
+        default = pd.Timestamp("2026-07-09") if pd.Timestamp("2026-07-09") in ok_days else ok_days.max()
+        replay_date = pd.Timestamp(st.date_input("Forecast made on the evening of", value=default,
+                                                 min_value=ok_days.min(), max_value=ok_days.max()))
+        st.caption("Replay uses the real weather forecasts of that time. The final models have already seen "
+                   "summer 2025 and 2026, so replay looks a little better than real life. It only shows how the "
+                   "steps work.")
+    st.divider()
+    st.caption("Sai Praneeth Gilloju, DSA 598 Capstone, SUNY Polytechnic Institute")
+
+# ---------- forecast ----------
+try:
+    if mode.startswith("Past"):
+        if replay_date not in A.history.index:
+            st.error("There is no load data for that date. Please pick another day.")
+            st.stop()
+        with st.spinner("Getting the weather forecasts of that time..."):
+            res = core.run_forecast(A, replay_date, A.history, live=False, fetcher=cached_hourly)
+    else:
+        with st.spinner("Getting the latest load and the weather forecast..."):
+            recent = cached_recent_load(today.strftime("%Y-%m-%d"))
+            load_series = pd.concat([A.history, recent]).groupby(level=0).last()
+            res = core.run_forecast(A, recent.index.max(), load_series, live=True, fetcher=cached_hourly)
+except Exception as e:  # network problems should not crash the page
+    st.error("Could not get the data right now. Please try again in a few minutes.")
+    st.caption(f"Technical note: {type(e).__name__}")
+    st.stop()
+
+if res["status"] == "off_season":
+    st.warning(f"The last complete load day is {res['L'].date()}, which is outside the heat season (May to "
+               "September). The models know only these months, so no live forecast is shown. "
+               "Choose 'Past summer date (replay)' in the left menu to see how the page works.")
+    st.stop()
+if res["status"] == "weather_missing":
+    st.warning("The weather forecast is missing for some days, so no forecast is shown. Please try again later.")
+    st.stop()
+
+wx = res["wx"]
+replay = mode.startswith("Past")
+st.subheader(f"Seven day outlook, made after the load of {res['L'].strftime('%A %d %B %Y')} is known")
+
+# ---------- table ----------
+show = pd.DataFrame({
+    "Date": wx.index.strftime("%a %d %b"),
+    "Days ahead": wx["lead"].values,
+    "Max temp (F)": wx["temp_max"].round(1).values,
+    "Forecast load (MW)": wx["final_load"].round(0).values,
+    "Stress (0 to 1)": wx["stress"].round(2).values,
+    "Level": wx["level"].values,
+    "Note": wx["note"].values,
+})
+if replay:
+    show["Real load (MW)"] = wx["real_load"].round(0).values
+    show["Real level"] = wx["real_level"].values
+styler = show.style.format({"Max temp (F)": "{:.1f}", "Forecast load (MW)": "{:.0f}", "Stress (0 to 1)": "{:.2f}"},
+                           na_rep="")
+cols_to_color = ["Level"] + (["Real level"] if replay else [])
+color_cells = styler.map if hasattr(styler, "map") else styler.applymap   # newer pandas has .map, older has .applymap
+styler = color_cells(level_style, subset=cols_to_color)
+st.dataframe(styler, hide_index=True, use_container_width=True)
+st.caption("Days 5 to 7 are an outlook, not a firm warning: the further away the day, the less sure the weather forecast.")
+
+chart = pd.DataFrame({"Forecast stress": wx["stress"].values}, index=wx.index.strftime("%a %d %b"))
+if replay:
+    chart["Real stress"] = wx["real_stress"].values
+st.bar_chart(chart)
+
+corr = res["corrections"]
+with st.expander("Recent correction used in this forecast"):
+    st.write("Before each forecast the page checks how wrong the model was in the last 3 weeks and shifts days 1 to 3 "
+             "by that average. This follows the load level, which drifts from year to year.")
+    st.table(pd.DataFrame({"Day ahead": list(corr.keys()),
+                           "Shift (MW)": [round(v[0], 1) for v in corr.values()],
+                           "Recent days used": [v[1] for v in corr.values()]}))
+
+# ---------- risk ----------
+st.subheader("Who is at risk?")
+valid = wx.dropna(subset=["stress"])
+if valid.empty:
+    st.info("All seven days are outside the heat season, so no risk is shown.")
+    st.stop()
+top_day = valid["stress"].idxmax()
+labels = list(valid.index.strftime("%a %d %b"))
+pick = st.selectbox("Choose a day", labels, index=labels.index(top_day.strftime("%a %d %b")))
+stress = float(valid.loc[valid.index.strftime("%a %d %b") == pick, "stress"].iloc[0])
+st.write(f"Grid stress on **{pick}**: **{stress:.2f}**. Risk = stress x vulnerability.")
+
+county_vals = core.county_risk(A, stress)
+c1, c2, c3 = st.columns(3)
+for col, (name, value) in zip([c1, c2, c3], county_vals.items()):
+    col.metric(f"{name} County risk", f"{value:.2f}", help="stress x population-weighted vulnerability of the county")
+
+tmin, tmax = A.tracts["vulnerability"].min(), A.tracts["vulnerability"].max()
+st.caption(f"The three county scores are close to each other, but tracts differ a lot ({tmin:.2f} to {tmax:.2f}). "
+           "So the tract list below is the most useful part.")
+top_n = st.slider("How many tracts to show", 5, 25, 10)
+tr = core.tract_risk(A, stress, top_n)
+st.dataframe(tr[["name", "county", "population", "sensitivity", "adaptive_capacity", "vulnerability", "risk"]]
+             .rename(columns={"name": "Census tract", "county": "County", "population": "People",
+                              "sensitivity": "Sensitivity", "adaptive_capacity": "Adaptive capacity",
+                              "vulnerability": "Vulnerability", "risk": "Risk"})
+             .style.format({"Sensitivity": "{:.2f}", "Adaptive capacity": "{:.2f}", "Vulnerability": "{:.2f}",
+                            "Risk": "{:.2f}", "People": "{:,.0f}"}),
+             hide_index=True, use_container_width=True)
+
+# ---------- explanations ----------
+with st.expander("How to read this page"):
+    st.markdown(f"""
+**Stress** says how high the day's peak load is compared with the summer peaks of 2018 to 2024.
+A stress of 0.90 means the load is higher than 90 out of 100 past summer peaks.
+
+| Level | Stress |
+|---|---|
+| Low | below {cfg['moderate_line']:.2f} |
+| Moderate | {cfg['moderate_line']:.2f} to {cfg['warning_line']:.2f} |
+| High | {cfg['warning_line']:.2f} to {cfg['extreme_line']:.2f} |
+| Extreme | {cfg['extreme_line']:.2f} and above |
+
+A **warning** starts at High (stress {cfg['warning_line']:.2f}). The line was chosen by testing on summers 2025 and 2026.
+**Vulnerability** (0 to 1) comes from 8 Census indicators per tract: age 65 and over, 65 and over living alone,
+disability, poverty, low income, renters, old housing and no vehicle. **Risk** is high only when the grid is
+stressed and the people there are vulnerable.
+""")
+
+with st.expander("What this page cannot do (please read)"):
+    st.markdown(f"""
+- The electricity load is for the **whole Mohawk Valley zone** (one number for all three counties). The weather is
+  taken from **one point in Utica (Oneida County)**.
+- The model is trained on May to September only, so it shows nothing in the other months.
+- On tests with 2025 and 2026 (with real weather) the average error was about 28 MW for tomorrow (about 55 MW on the
+  hottest days) and about 37 MW for days 2 to 7 (about 69 MW on the hottest days). With forecast weather the errors are
+  larger, and the model is usually too low on the hottest days.
+- Vulnerability shows who may have a harder time. It is **not** a count of sick people.
+- Seven tracts with no median income are not scored (about 4,400 people).
+""")
+
+st.caption("Data: NYISO load, Open-Meteo weather, US Census ACS (2024). Code and method are public.")
