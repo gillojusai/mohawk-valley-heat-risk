@@ -6,6 +6,7 @@ Everything here follows the notebook (cells 43 to 48): same features, same cut p
 """
 import io
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -69,8 +70,20 @@ def level_of(stress, cfg):
 def fetch_hourly(url, hourly, lat, lon, **extra):
     params = {"latitude": lat, "longitude": lon, "hourly": hourly,
               "temperature_unit": "fahrenheit", "timezone": TIMEZONE, **extra}
-    r = requests.get(url, params=params, timeout=120)
-    r.raise_for_status()
+    # the weather service is sometimes slow, so we try up to 3 times (slow answers and server errors only)
+    for attempt in range(3):
+        try:
+            r = requests.get(url, params=params, timeout=20)
+            r.raise_for_status()
+            break
+        except requests.exceptions.HTTPError as e:
+            code = e.response.status_code if e.response is not None else 0
+            if attempt == 2 or (code < 500 and code != 429):   # a real mistake (like a bad date) is not retried
+                raise
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(2 * (attempt + 1))
     h = pd.DataFrame(r.json()["hourly"])
     h["date"] = pd.to_datetime(h["time"]).dt.floor("D")
     return h
