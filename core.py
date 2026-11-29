@@ -7,6 +7,7 @@ Everything here follows the notebook (cells 43 to 48): same features, same cut p
 import io
 import json
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from pandas.tseries.holiday import USFederalHolidayCalendar
 PREV_API = "https://previous-runs-api.open-meteo.com/v1/forecast"
 LIVE_API = "https://api.open-meteo.com/v1/forecast"
 NYISO_URL = "https://mis.nyiso.com/public/csv/palIntegrated/{day}palIntegrated.csv"
+NYISO_ZIP_URL = "https://mis.nyiso.com/public/csv/palIntegrated/{day}palIntegrated_csv.zip"
 ZONE = "MHK VL"
 TIMEZONE = "America/New_York"
 LEVELS = ["Low", "Moderate", "High", "Extreme"]
@@ -106,24 +108,63 @@ def add_calendar(df, holidays):
 
 
 # ---------- live load from NYISO ----------
+def _read_nyiso_csv(file_like):
+    """One NYISO file -> rows of (date, load) for our zone only."""
+    df = pd.read_csv(file_like)
+    df = df[df["Name"] == ZONE]
+    ts = pd.to_datetime(df["Time Stamp"])
+    return pd.DataFrame({"date": ts.dt.normalize().values, "load": df["Integrated Load"].astype(float).values})
+
+
+def _complete_day_peaks(frames):
+    """Daily peak (MW) from the rows, keeping complete days only (23 to 25 hours)."""
+    if not frames:
+        return pd.Series(dtype=float)
+    g = pd.concat(frames).groupby("date")["load"].agg(["max", "count"])
+    return g.loc[g["count"] >= 23, "max"]
+
+
 def fetch_nyiso_recent(end_day, days_back=40, get=None):
-    """Daily peak load (MW) of the Mohawk Valley zone for the last days, complete days only."""
+    """Daily peak load (MW) of the Mohawk Valley zone for the last days, complete days only.
+
+    NYISO keeps the daily files for only about 10 days, so older days are read from the monthly zip files.
+    Where both exist, the daily file wins (it is the newest).
+    """
     get = get or requests.get
-    rows = []
-    for day in pd.date_range(end=pd.Timestamp(end_day), periods=days_back):
-        r = get(NYISO_URL.format(day=day.strftime("%Y%m%d")), timeout=30)
-        if r.status_code != 200:
+    end_day = pd.Timestamp(end_day).normalize()
+    days = pd.date_range(end=end_day, periods=days_back)
+
+    # 1. monthly zip files (older days)
+    zip_frames = []
+    for month_start in sorted({d.replace(day=1) for d in days}):
+        try:
+            r = get(NYISO_ZIP_URL.format(day=month_start.strftime("%Y%m%d")), timeout=60)
+            if r.status_code != 200:
+                continue
+            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+                for name in z.namelist():
+                    zip_frames.append(_read_nyiso_csv(z.open(name)))
+        except Exception:
             continue
-        df = pd.read_csv(io.StringIO(r.text))
-        df = df[df["Name"] == ZONE]
-        if df.empty:
+
+    # 2. daily files (the newest days)
+    daily_frames = []
+    for day in days[-12:]:
+        try:
+            r = get(NYISO_URL.format(day=day.strftime("%Y%m%d")), timeout=30)
+            if r.status_code != 200:
+                continue
+            daily_frames.append(_read_nyiso_csv(io.StringIO(r.text)))
+        except Exception:
             continue
-        ts = pd.to_datetime(df["Time Stamp"])
-        rows.append(pd.DataFrame({"date": ts.dt.normalize().values, "load": df["Integrated Load"].astype(float).values}))
-    if not rows:
+
+    peaks = _complete_day_peaks(daily_frames).combine_first(_complete_day_peaks(zip_frames))
+    if peaks.empty:
         raise RuntimeError("no NYISO load files could be read")
-    g = pd.concat(rows).groupby("date")["load"].agg(["max", "count"])
-    return g.loc[g["count"] >= 23, "max"].rename("peak_load")
+    peaks = peaks[(peaks.index >= days[0]) & (peaks.index <= end_day)].sort_index()
+    if peaks.empty:
+        raise RuntimeError("no NYISO load files could be read")
+    return peaks.rename("peak_load")
 
 
 # ---------- the 7 day forecast ----------

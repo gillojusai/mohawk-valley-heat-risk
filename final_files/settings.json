@@ -1,0 +1,55 @@
+{
+  "d1_features": [
+    "temp_max",
+    "temp_min",
+    "cdd",
+    "dew_point",
+    "is_weekend",
+    "is_holiday",
+    "day_of_week",
+    "month",
+    "load_yesterday",
+    "load_lastweek"
+  ],
+  "nh_features": [
+    "temp_max",
+    "temp_min",
+    "cdd",
+    "dew_point",
+    "is_weekend",
+    "is_holiday",
+    "day_of_week",
+    "month"
+  ],
+  "balance_point": 65,
+  "summer_months": [
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "moderate_line": 0.5,
+  "warning_line": 0.75,
+  "high_load_day": 0.8,
+  "extreme_line": 0.95,
+  "stress_reference_years": "2018-2024",
+  "bias_correction_leads": [
+    1,
+    2,
+    3
+  ],
+  "bias_lookback_days": 21,
+  "bias_min_days": 5,
+  "outlook_leads": [
+    5,
+    6,
+    7
+  ],
+  "weather_location": "Oneida",
+  "weather_lat": 43.1,
+  "weather_lon": -75.23,
+  "trained_through": "2026-09-30",
+  "train_days_d1": 1377,
+  "train_days_nh": 1377
+}

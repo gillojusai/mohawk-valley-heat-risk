@@ -1,0 +1,4 @@
+county,tracts,population,vuln_weighted,vuln_median,vuln_min,vuln_max,vuln_std
+Herkimer,20,59757,0.528,0.55,0.284,0.853,0.167
+Oneida,68,224758,0.484,0.501,0.091,0.852,0.159
+Otsego,22,60108,0.463,0.452,0.248,0.633,0.117
