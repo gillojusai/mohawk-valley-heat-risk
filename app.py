@@ -147,15 +147,30 @@ stress = float(valid.loc[valid.index.strftime("%a %d %b") == pick, "stress"].ilo
 st.write(f"Grid stress on **{pick}**: **{stress:.2f}**. Risk = stress x vulnerability.")
 
 county_vals = core.county_risk(A, stress)
-c1, c2, c3 = st.columns(3)
-for col, (name, value) in zip([c1, c2, c3], county_vals.items()):
-    col.metric(f"{name} County risk", f"{value:.2f}", help="stress x population-weighted vulnerability of the county")
+county_choice = st.selectbox("Choose a county", ["All three counties"] + list(county_vals.index))
 
-tmin, tmax = A.tracts["vulnerability"].min(), A.tracts["vulnerability"].max()
-st.caption(f"The three county scores are close to each other, but tracts differ a lot ({tmin:.2f} to {tmax:.2f}). "
-           "So the tract list below is the most useful part.")
+if county_choice == "All three counties":
+    c1, c2, c3 = st.columns(3)
+    for col, (name, value) in zip([c1, c2, c3], county_vals.items()):
+        col.metric(f"{name} County risk", f"{value:.2f}", help="stress x population-weighted vulnerability of the county")
+    tmin, tmax = A.tracts["vulnerability"].min(), A.tracts["vulnerability"].max()
+    st.caption(f"The three county scores are close to each other, but tracts differ a lot ({tmin:.2f} to {tmax:.2f}). "
+               "So the tract list below is the most useful part.")
+else:
+    st.metric(f"{county_choice} County risk", f"{county_vals[county_choice]:.2f}",
+              help="stress x population-weighted vulnerability of the county")
+
+def _norm(x):
+    return str(x).replace("County", "").strip().lower()
+
+all_tr = core.tract_risk(A, stress, len(A.tracts))
+if county_choice != "All three counties":
+    all_tr = all_tr[all_tr["county"].map(_norm) == _norm(county_choice)]
+if all_tr.empty:
+    st.info("No scored tracts found for this county.")
+    st.stop()
 top_n = st.slider("How many tracts to show", 5, 25, 10)
-tr = core.tract_risk(A, stress, top_n)
+tr = all_tr.head(top_n)
 st.dataframe(tr[["name", "county", "population", "sensitivity", "adaptive_capacity", "vulnerability", "risk"]]
              .rename(columns={"name": "Census tract", "county": "County", "population": "People",
                               "sensitivity": "Sensitivity", "adaptive_capacity": "Adaptive capacity",
