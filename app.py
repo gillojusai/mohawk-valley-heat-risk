@@ -5,6 +5,8 @@ Public data only: NYISO load, Open-Meteo weather, US Census ACS.
 """
 from pathlib import Path
 
+import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -110,21 +112,34 @@ show = pd.DataFrame({
     "Level": wx["level"].values,
     "Note": wx["note"].values,
 })
+if not show["Note"].astype(str).str.strip().replace("nan", "").any():
+    show = show.drop(columns=["Note"])
 if replay:
     show["Real load (MW)"] = wx["real_load"].round(0).values
     show["Real level"] = wx["real_level"].values
-styler = show.style.format({"Max temp (F)": "{:.1f}", "Forecast load (MW)": "{:.0f}", "Stress (0 to 1)": "{:.2f}"},
-                           na_rep="")
+styler = show.style.format({"Max temp (F)": "{:.1f}", "Forecast load (MW)": "{:.0f}", "Stress (0 to 1)": "{:.2f}",
+                                  "Real load (MW)": "{:,.0f}"}, na_rep="")
 cols_to_color = ["Level"] + (["Real level"] if replay else [])
 color_cells = styler.map if hasattr(styler, "map") else styler.applymap   # newer pandas has .map, older has .applymap
 styler = color_cells(level_style, subset=cols_to_color)
 st.dataframe(styler, hide_index=True, use_container_width=True)
 st.caption("Days 5 to 7 are an outlook, not a firm warning: the further away the day, the less sure the weather forecast.")
 
-chart = pd.DataFrame({"Forecast stress": wx["stress"].values}, index=wx.index.strftime("%a %d %b"))
+chart = pd.DataFrame({"Date": wx.index.strftime("%a %d %b"), "Forecast stress": wx["stress"].values})
 if replay:
     chart["Real stress"] = wx["real_stress"].values
-st.bar_chart(chart)
+date_order = list(chart["Date"])
+long_chart = chart.melt(id_vars="Date", var_name="Series", value_name="Stress")
+bars = alt.Chart(long_chart).mark_bar().encode(
+    x=alt.X("Date:N", sort=date_order, title=None, axis=alt.Axis(labelAngle=0)),
+    xOffset=alt.XOffset("Series:N"),
+    y=alt.Y("Stress:Q", scale=alt.Scale(domain=[0, 1.05]), title="Stress (0 to 1)"),
+    color=alt.Color("Series:N", scale=alt.Scale(domain=["Forecast stress", "Real stress"], range=["#2a66c1", "#93c5fa"]),
+                    legend=alt.Legend(title=None, orient="bottom")),
+    tooltip=["Date", "Series", alt.Tooltip("Stress:Q", format=".2f")])
+line = alt.Chart(pd.DataFrame({"y": [cfg["warning_line"]]})).mark_rule(strokeDash=[5, 4], color="#e8871e", size=2).encode(y="y:Q")
+st.altair_chart((bars + line).properties(height=300), use_container_width=True)
+st.caption(f"Dotted orange line: stress {cfg['warning_line']:.2f}, where the High level starts.")
 
 corr = res["corrections"]
 with st.expander("Recent correction used in this forecast"):
@@ -133,6 +148,31 @@ with st.expander("Recent correction used in this forecast"):
     st.table(pd.DataFrame({"Day ahead": list(corr.keys()),
                            "Shift (MW)": [round(v[0], 1) for v in corr.values()],
                            "Recent days used": [v[1] for v in corr.values()]}))
+
+# ---------- each county has its own temperature, so its own stress ----------
+by = res["by_county"]
+county_names = list(A.counties.index)
+keys = {name: core._county_key(name) for name in county_names}
+
+st.subheader("Temperature and stress, county by county")
+cols = {"Date": wx.index.strftime("%a %d %b")}
+for name in county_names:
+    tbl = by.get(keys[name])
+    cols[f"{name} max temp (F)"] = tbl["temp_max"].round(1).values if tbl is not None else [np.nan] * len(wx)
+for name in county_names:
+    tbl = by.get(keys[name])
+    cols[f"{name} stress"] = tbl["stress"].round(2).values if tbl is not None else [np.nan] * len(wx)
+cty = pd.DataFrame(cols)
+stress_cols = [f"{name} stress" for name in county_names]
+
+def stress_style(v):
+    return level_style(core.level_of(v, cfg) if pd.notna(v) else "")
+
+cty_style = cty.style.format({c: "{:.2f}" for c in stress_cols} | {f"{n} max temp (F)": "{:.1f}" for n in county_names}, na_rep="")
+cty_style = (cty_style.map if hasattr(cty_style, "map") else cty_style.applymap)(stress_style, subset=stress_cols)
+st.dataframe(cty_style, hide_index=True, use_container_width=True)
+st.caption("Each county uses the weather forecast of its own place: Utica for Oneida, Herkimer village for Herkimer, "
+           "Cooperstown for Otsego. The same model turns each temperature into a stress.")
 
 # ---------- risk ----------
 st.subheader("Who is at risk?")
@@ -143,27 +183,48 @@ if valid.empty:
 top_day = valid["stress"].idxmax()
 labels = list(valid.index.strftime("%a %d %b"))
 pick = st.selectbox("Choose a day", labels, index=labels.index(top_day.strftime("%a %d %b")))
-stress = float(valid.loc[valid.index.strftime("%a %d %b") == pick, "stress"].iloc[0])
-st.write(f"Grid stress on **{pick}**: **{stress:.2f}**. Risk = stress x vulnerability.")
+day = valid.index[valid.index.strftime("%a %d %b") == pick][0]
+zone_stress = float(valid.loc[day, "stress"])
 
-county_vals = core.county_risk(A, stress)
-county_choice = st.selectbox("Choose a county", ["All three counties"] + list(county_vals.index))
+stress_by, temp_by, missing = {}, {}, []
+for name in county_names:
+    tbl = by.get(keys[name])
+    if tbl is None or pd.isna(tbl.loc[day, "stress"]):
+        stress_by[keys[name]], temp_by[keys[name]] = zone_stress, np.nan
+        missing.append(name)
+    else:
+        stress_by[keys[name]], temp_by[keys[name]] = float(tbl.loc[day, "stress"]), float(tbl.loc[day, "temp_max"])
+if missing:
+    st.warning("The weather forecast for " + ", ".join(missing) + " is missing, so the stress made with the Utica "
+               "weather is used for it.")
+st.write(f"Risk on **{pick}** = the county's stress x the county's vulnerability.")
+
+county_vals = core.county_risk(A, stress_by)
+county_choice = st.selectbox("Choose a county", ["All three counties"] + county_names)
+
+def county_line(name):
+    k = keys[name]
+    t = f"{temp_by[k]:.0f} F, " if pd.notna(temp_by[k]) else ""
+    return f"Max temp {t}stress {stress_by[k]:.2f} ({core.level_of(stress_by[k], cfg)})"
 
 if county_choice == "All three counties":
-    c1, c2, c3 = st.columns(3)
-    for col, (name, value) in zip([c1, c2, c3], county_vals.items()):
-        col.metric(f"{name} County risk", f"{value:.2f}", help="stress x population-weighted vulnerability of the county")
+    boxes = st.columns(3)
+    for col, name in zip(boxes, county_names):
+        col.metric(f"{name} County risk", f"{county_vals[name]:.2f}",
+                   help="the county's stress x the population-weighted vulnerability of the county")
+        col.caption(county_line(name))
     tmin, tmax = A.tracts["vulnerability"].min(), A.tracts["vulnerability"].max()
     st.caption(f"The three county scores are close to each other, but tracts differ a lot ({tmin:.2f} to {tmax:.2f}). "
                "So the tract list below is the most useful part.")
 else:
     st.metric(f"{county_choice} County risk", f"{county_vals[county_choice]:.2f}",
-              help="stress x population-weighted vulnerability of the county")
+              help="the county's stress x the population-weighted vulnerability of the county")
+    st.caption(county_line(county_choice))
 
 def _norm(x):
     return str(x).replace("County", "").strip().lower()
 
-all_tr = core.tract_risk(A, stress, len(A.tracts))
+all_tr = core.tract_risk(A, stress_by, len(A.tracts))
 if county_choice != "All three counties":
     all_tr = all_tr[all_tr["county"].map(_norm) == _norm(county_choice)]
 if all_tr.empty:
@@ -171,12 +232,12 @@ if all_tr.empty:
     st.stop()
 top_n = st.slider("How many tracts to show", 5, 25, 10)
 tr = all_tr.head(top_n)
-st.dataframe(tr[["name", "county", "population", "sensitivity", "adaptive_capacity", "vulnerability", "risk"]]
+st.dataframe(tr[["name", "county", "population", "sensitivity", "adaptive_capacity", "vulnerability", "stress", "risk"]]
              .rename(columns={"name": "Census tract", "county": "County", "population": "People",
                               "sensitivity": "Sensitivity", "adaptive_capacity": "Adaptive capacity",
-                              "vulnerability": "Vulnerability", "risk": "Risk"})
+                              "vulnerability": "Vulnerability", "stress": "Stress", "risk": "Risk"})
              .style.format({"Sensitivity": "{:.2f}", "Adaptive capacity": "{:.2f}", "Vulnerability": "{:.2f}",
-                            "Risk": "{:.2f}", "People": "{:,.0f}"}),
+                            "Stress": "{:.2f}", "Risk": "{:.2f}", "People": "{:,.0f}"}),
              hide_index=True, use_container_width=True)
 
 # ---------- explanations ----------
@@ -200,8 +261,10 @@ stressed and the people there are vulnerable.
 
 with st.expander("What this page cannot do (please read)"):
     st.markdown(f"""
-- The electricity load is for the **whole Mohawk Valley zone** (one number for all three counties). The weather is
-  taken from **one point in Utica (Oneida County)**.
+- The electricity load is for the **whole Mohawk Valley zone** (one number for all three counties). Each county uses
+  the temperature of **one point**: Utica, Herkimer village and Cooperstown. The model learned from the Utica
+  weather, so the stress of Herkimer and Otsego is an estimate: it shows how the same model reacts to their
+  own temperature.
 - The model is trained on May to September only, so it shows nothing in the other months.
 - On tests with 2025 and 2026 (with real weather) the average error was about 28 MW for tomorrow (about 55 MW on the
   hottest days) and about 37 MW for days 2 to 7 (about 69 MW on the hottest days). With forecast weather the errors are

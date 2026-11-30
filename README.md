@@ -53,7 +53,7 @@ streamlit run app.py
 
 ## Limits
 
-- The load is for the whole Mohawk Valley zone. The weather comes from one point in Utica (Oneida County).
+- The load is for the whole Mohawk Valley zone. Each county uses the weather of one point (Utica, Herkimer village, Cooperstown). The model learned from the Utica weather, so the stress of Herkimer and Otsego is an estimate.
 - The models are trained on May to September 2018 to 2026 only.
 - Days 5 to 7 are an outlook, not a firm warning.
 - Vulnerability shows who may have a harder time. It is not a count of sick people.

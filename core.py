@@ -22,6 +22,8 @@ LIVE_API = "https://api.open-meteo.com/v1/forecast"
 NYISO_URL = "https://mis.nyiso.com/public/csv/palIntegrated/{day}palIntegrated.csv"
 NYISO_ZIP_URL = "https://mis.nyiso.com/public/csv/palIntegrated/{day}palIntegrated_csv.zip"
 ZONE = "MHK VL"
+# one weather point for each of the other two counties (Oneida uses the Utica point saved in settings.json)
+COUNTY_POINTS = {"Herkimer": (43.03, -74.99), "Otsego": (42.70, -74.92)}
 TIMEZONE = "America/New_York"
 LEVELS = ["Low", "Moderate", "High", "Extreme"]
 
@@ -187,6 +189,48 @@ def recent_bias(assets, h_prev, d, load_series):
     return float(err.mean()), len(w)
 
 
+def _weather_for(assets, targets, lat, lon, live, fetcher):
+    """Daily weather for the 7 target days at one place. Returns None when a value is missing."""
+    cfg = assets.cfg
+    if live:
+        h = fetcher(LIVE_API, "temperature_2m,dew_point_2m", lat, lon, past_days=2, forecast_days=8)
+        wx = daily_weather(h, "temperature_2m", "dew_point_2m", cfg).reindex(targets)
+    else:
+        hv = ",".join(f"{v}_previous_day{k}" for k in range(1, 8) for v in ("temperature_2m", "dew_point_2m"))
+        h = fetcher(PREV_API, hv, lat, lon, start_date=targets[0].strftime("%Y-%m-%d"),
+                    end_date=targets[-1].strftime("%Y-%m-%d"))
+        wx = pd.concat([daily_weather(h, f"temperature_2m_previous_day{k}", f"dew_point_2m_previous_day{k}", cfg)
+                        .loc[[T]] for k, T in enumerate(targets, 1)])
+    if wx[["temp_max", "temp_min", "dew_point"]].isna().any().any():
+        return None
+    wx = add_calendar(wx, assets.holidays)
+    wx["lead"] = range(1, 8)
+    return wx
+
+
+def _predict(assets, wx, load_series):
+    """Predicted peak load (MW) for each of the 7 days, before the correction."""
+    cfg = assets.cfg
+    preds = []
+    for T, row in wx.iterrows():
+        if row["lead"] == 1:
+            x = wx.loc[[T]].copy()
+            x["load_yesterday"] = load_series.get(T - pd.Timedelta(days=1), np.nan)
+            x["load_lastweek"] = load_series.get(T - pd.Timedelta(days=7), np.nan)
+            preds.append(float(assets.d1.predict(x[cfg["d1_features"]])[0]))
+        else:
+            preds.append(float(assets.nh.predict(wx.loc[[T], cfg["nh_features"]])[0]))
+    return preds
+
+
+def _stress_and_level(assets, final_load, index):
+    """Stress and level of each day; days after September get none."""
+    cfg = assets.cfg
+    in_season = index.month.isin(cfg["summer_months"])
+    stress = np.where(in_season, stress_of_load(np.asarray(final_load), assets.peaks), np.nan)
+    return stress, [level_of(s, cfg) for s in stress]
+
+
 def run_forecast(assets, issue_day, load_series, live, fetcher=fetch_hourly):
     """Forecast the 7 days after issue_day (the last complete load day).
 
@@ -203,21 +247,11 @@ def run_forecast(assets, issue_day, load_series, live, fetcher=fetch_hourly):
 
     targets = [L + pd.Timedelta(days=k) for k in range(1, 8)]
     try:
-        if live:
-            h = fetcher(LIVE_API, "temperature_2m,dew_point_2m", lat, lon, past_days=2, forecast_days=8)
-            wx = daily_weather(h, "temperature_2m", "dew_point_2m", cfg).reindex(targets)
-        else:
-            hv = ",".join(f"{v}_previous_day{k}" for k in range(1, 8) for v in ("temperature_2m", "dew_point_2m"))
-            h = fetcher(PREV_API, hv, lat, lon, start_date=targets[0].strftime("%Y-%m-%d"),
-                        end_date=targets[-1].strftime("%Y-%m-%d"))
-            wx = pd.concat([daily_weather(h, f"temperature_2m_previous_day{k}", f"dew_point_2m_previous_day{k}", cfg)
-                            .loc[[T]] for k, T in enumerate(targets, 1)])
+        wx = _weather_for(assets, targets, lat, lon, live, fetcher)
     except (KeyError, ValueError):
         return {"status": "weather_missing", "L": L}
-    if wx[["temp_max", "temp_min", "dew_point"]].isna().any().any():
+    if wx is None:
         return {"status": "weather_missing", "L": L}
-    wx = add_calendar(wx, assets.holidays)
-    wx["lead"] = range(1, 8)
 
     # recent errors for the correction (leads in settings, 1 to 3)
     hp = ",".join(f"{v}_previous_day{k}" for k in (1, 2, 3) for v in ("temperature_2m", "dew_point_2m"))
@@ -228,37 +262,58 @@ def run_forecast(assets, issue_day, load_series, live, fetcher=fetch_hourly):
         corr[d] = recent_bias(assets, h_prev, d, load_series)
 
     # predictions
-    preds = []
-    for T, row in wx.iterrows():
-        if row["lead"] == 1:
-            x = wx.loc[[T]].copy()
-            x["load_yesterday"] = load_series.get(T - pd.Timedelta(days=1), np.nan)
-            x["load_lastweek"] = load_series.get(T - pd.Timedelta(days=7), np.nan)
-            preds.append(float(assets.d1.predict(x[cfg["d1_features"]])[0]))
-        else:
-            preds.append(float(assets.nh.predict(wx.loc[[T], cfg["nh_features"]])[0]))
+    preds = _predict(assets, wx, load_series)
     wx["pred_load"] = preds
     wx["correction"] = [corr.get(l, (0.0, 0))[0] for l in wx["lead"]]
     wx["final_load"] = wx["pred_load"] + wx["correction"]
 
     # days after September are outside what the models know, so they get no stress
     in_season = wx.index.month.isin(cfg["summer_months"])
-    wx["stress"] = np.where(in_season, stress_of_load(wx["final_load"].values, assets.peaks), np.nan)
-    wx["level"] = [level_of(s, cfg) for s in wx["stress"]]
+    wx["stress"], wx["level"] = _stress_and_level(assets, wx["final_load"].values, wx.index)
     wx["note"] = np.where(wx["lead"].isin(cfg["outlook_leads"]), "outlook", "")
     wx.loc[~in_season, "note"] = "outside season"
     if not live:
         wx["real_load"] = [load_series.get(T, np.nan) for T in wx.index]
         wx["real_stress"] = [stress_of_load(v, assets.peaks) if pd.notna(v) else np.nan for v in wx["real_load"]]
         wx["real_level"] = [level_of(s, cfg) if pd.notna(s) else "" for s in wx["real_stress"]]
-    return {"status": "ok", "L": L, "wx": wx, "corrections": corr}
+
+    # each county gets its own temperature, so its own stress. The model is the same and the correction is
+    # the zone correction (made with the Utica weather), so the difference between counties is the weather only.
+    by_county = {"Oneida": wx[["temp_max", "final_load", "stress", "level"]].copy()}
+    for name, (c_lat, c_lon) in COUNTY_POINTS.items():
+        try:
+            wc = _weather_for(assets, targets, c_lat, c_lon, live, fetcher)
+        except Exception:
+            wc = None
+        if wc is None:
+            by_county[name] = None          # the page says that this county's weather is missing
+            continue
+        wc["final_load"] = np.array(_predict(assets, wc, load_series)) + wx["correction"].values
+        wc["stress"], wc["level"] = _stress_and_level(assets, wc["final_load"].values, wc.index)
+        by_county[name] = wc[["temp_max", "final_load", "stress", "level"]].copy()
+    return {"status": "ok", "L": L, "wx": wx, "corrections": corr, "by_county": by_county}
 
 
 # ---------- risk = stress x vulnerability ----------
+def _county_key(name):
+    return str(name).replace("County", "").strip().title()
+
+
 def county_risk(assets, stress):
+    """stress is one number for all counties, or a dict county -> stress."""
+    if isinstance(stress, dict):
+        st_ = pd.Series({_county_key(c): stress.get(_county_key(c), np.nan) for c in assets.counties.index},
+                        index=assets.counties.index)
+        return (assets.counties["vuln_weighted"] * st_).rename("risk")
     return (assets.counties["vuln_weighted"] * stress).rename("risk")
 
 
 def tract_risk(assets, stress, top=10):
-    t = assets.tracts.assign(risk=stress * assets.tracts["vulnerability"])
+    """stress is one number for all tracts, or a dict county -> stress (each tract gets its own county's stress)."""
+    t = assets.tracts.copy()
+    if isinstance(stress, dict):
+        t["stress"] = t["county"].map(lambda c: stress.get(_county_key(c), np.nan))
+    else:
+        t["stress"] = stress
+    t["risk"] = t["stress"] * t["vulnerability"]
     return t.sort_values("risk", ascending=False).head(top)
