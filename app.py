@@ -100,29 +100,78 @@ if res["status"] == "weather_missing":
 
 wx = res["wx"]
 replay = mode.startswith("Past")
+
+# ---------- each county has its own temperature, so its own stress ----------
+by = res["by_county"]
+county_names = list(A.counties.index)
+keys = {name: core._county_key(name) for name in county_names}
+
+
+def county_stress_for(day):
+    """Stress and max temp of each county on one day. A county with no weather uses the zone stress."""
+    zone_stress = float(wx.loc[day, "stress"])
+    stress_by, temp_by, missing = {}, {}, []
+    for name in county_names:
+        tbl = by.get(keys[name])
+        if tbl is None or pd.isna(tbl.loc[day, "stress"]):
+            stress_by[keys[name]], temp_by[keys[name]] = zone_stress, np.nan
+            missing.append(name)
+        else:
+            stress_by[keys[name]], temp_by[keys[name]] = float(tbl.loc[day, "stress"]), float(tbl.loc[day, "temp_max"])
+    return stress_by, temp_by, missing
+
+
+# ---------- summary ----------
+st.subheader("Summary")
+valid = wx.dropna(subset=["stress"])
+if valid.empty:
+    st.info("All seven days are outside the heat season, so there is no summary.")
+else:
+    first_day = valid.index[0]
+    s_by, t_by, _ = county_stress_for(first_day)
+    risk_now = core.county_risk(A, s_by)
+    top_county = risk_now.idxmax()
+    st.caption(f"First day of the outlook: **{first_day.strftime('%A %d %B %Y')}** (Mohawk Valley region)")
+    b1, b2, b3 = st.columns(3)
+    b1.metric("Max temperature (F), forecast", f"{wx.loc[first_day, 'temp_max']:.0f}")
+    b2.metric("Grid stress (0 to 1)", f"{wx.loc[first_day, 'stress']:.2f}",
+              help="Stress says how busy the grid is compared with past summer days.")
+    b2.caption(f"Stress level: {wx.loc[first_day, 'level']}")
+    b3.metric("Highest county risk (0 to 1)", f"{risk_now.max():.2f}",
+              help="Risk = the county's stress x the county's vulnerability.")
+    b3.caption(f"{top_county} County, on this day. Higher means more at risk.")
+st.divider()
+
 st.subheader(f"Seven day outlook, made after the load of {res['L'].strftime('%A %d %B %Y')} is known")
+st.caption("This table is for the **whole Mohawk Valley region**, because the grid load is known for the whole region "
+           "only. **Stress** = how busy the grid is compared with past summer days, from 0 to 1. "
+           "Max temperature is the weather forecast.")
 
 # ---------- table ----------
-show = pd.DataFrame({
-    "Date": wx.index.strftime("%a %d %b"),
-    "Days ahead": wx["lead"].values,
-    "Max temp (F)": wx["temp_max"].round(1).values,
-    "Forecast load (MW)": wx["final_load"].round(0).values,
-    "Stress (0 to 1)": wx["stress"].round(2).values,
-    "Level": wx["level"].values,
-    "Note": wx["note"].values,
-})
-if not show["Note"].astype(str).str.strip().replace("nan", "").any():
-    show = show.drop(columns=["Note"])
+show = pd.DataFrame({"Date": wx.index.strftime("%a %d %b"), "Days ahead": wx["lead"].values,
+                     "Max temp (F)": wx["temp_max"].round(1).values,
+                     "Forecast load (MW)": wx["final_load"].round(0).values})
 if replay:
     show["Real load (MW)"] = wx["real_load"].round(0).values
-    show["Real level"] = wx["real_level"].values
-styler = show.style.format({"Max temp (F)": "{:.1f}", "Forecast load (MW)": "{:.0f}", "Stress (0 to 1)": "{:.2f}",
-                                  "Real load (MW)": "{:,.0f}"}, na_rep="")
-cols_to_color = ["Level"] + (["Real level"] if replay else [])
+show["Forecast stress (0 to 1)"] = wx["stress"].round(2).values
+if replay:
+    show["Real stress (0 to 1)"] = wx["real_stress"].round(2).values
+show["Forecast stress level"] = wx["level"].values
+if replay:
+    show["Real stress level"] = wx["real_level"].values
+note_col = wx["note"].astype(str).str.strip().replace("nan", "")
+if note_col.any():
+    show["Note"] = wx["note"].values
+fmt = {"Max temp (F)": "{:.1f}", "Forecast load (MW)": "{:,.0f}", "Real load (MW)": "{:,.0f}",
+       "Forecast stress (0 to 1)": "{:.2f}", "Real stress (0 to 1)": "{:.2f}"}
+styler = show.style.format({k: v for k, v in fmt.items() if k in show.columns}, na_rep="")
+cols_to_color = ["Forecast stress level"] + (["Real stress level"] if replay else [])
 color_cells = styler.map if hasattr(styler, "map") else styler.applymap   # newer pandas has .map, older has .applymap
 styler = color_cells(level_style, subset=cols_to_color)
 st.dataframe(styler, hide_index=True, use_container_width=True)
+if replay:
+    st.caption("Real load and real stress are shown because this past day has already happened. For a live forecast "
+               "they do not exist yet, so they are not shown.")
 st.caption("Days 5 to 7 are an outlook, not a firm warning: the further away the day, the less sure the weather forecast.")
 
 chart = pd.DataFrame({"Date": wx.index.strftime("%a %d %b"), "Forecast stress": wx["stress"].values})
@@ -149,12 +198,9 @@ with st.expander("Recent correction used in this forecast"):
                            "Shift (MW)": [round(v[0], 1) for v in corr.values()],
                            "Recent days used": [v[1] for v in corr.values()]}))
 
-# ---------- each county has its own temperature, so its own stress ----------
-by = res["by_county"]
-county_names = list(A.counties.index)
-keys = {name: core._county_key(name) for name in county_names}
-
+# ---------- county by county ----------
 st.subheader("Temperature and stress, county by county")
+st.caption("Same days as above, now split by county. These columns follow the mode and date chosen in the left menu.")
 cols = {"Date": wx.index.strftime("%a %d %b")}
 for name in county_names:
     tbl = by.get(keys[name])
@@ -175,25 +221,18 @@ st.caption("Each county uses the weather forecast of its own place: Utica for On
            "Cooperstown for Otsego. The same model turns each temperature into a stress.")
 
 # ---------- risk ----------
-st.subheader("Who is at risk?")
-valid = wx.dropna(subset=["stress"])
+st.subheader("Total risk level by county")
+st.caption("Risk = the county's stress x how vulnerable its people are. Risk is from 0 to 1. "
+           "Higher means more at risk.")
 if valid.empty:
-    st.info("All seven days are outside the heat season, so no risk is shown.")
     st.stop()
 top_day = valid["stress"].idxmax()
 labels = list(valid.index.strftime("%a %d %b"))
-pick = st.selectbox("Choose a day", labels, index=labels.index(top_day.strftime("%a %d %b")))
+pick = st.selectbox("Choose a day (this changes only the risk section below)", labels,
+                    index=labels.index(top_day.strftime("%a %d %b")))
 day = valid.index[valid.index.strftime("%a %d %b") == pick][0]
-zone_stress = float(valid.loc[day, "stress"])
 
-stress_by, temp_by, missing = {}, {}, []
-for name in county_names:
-    tbl = by.get(keys[name])
-    if tbl is None or pd.isna(tbl.loc[day, "stress"]):
-        stress_by[keys[name]], temp_by[keys[name]] = zone_stress, np.nan
-        missing.append(name)
-    else:
-        stress_by[keys[name]], temp_by[keys[name]] = float(tbl.loc[day, "stress"]), float(tbl.loc[day, "temp_max"])
+stress_by, temp_by, missing = county_stress_for(day)
 if missing:
     st.warning("The weather forecast for " + ", ".join(missing) + " is missing, so the stress made with the Utica "
                "weather is used for it.")
@@ -255,8 +294,8 @@ A stress of 0.90 means the load is higher than 90 out of 100 past summer peaks.
 
 A **warning** starts at High (stress {cfg['warning_line']:.2f}). The line was chosen by testing on summers 2025 and 2026.
 **Vulnerability** (0 to 1) comes from 8 Census indicators per tract: age 65 and over, 65 and over living alone,
-disability, poverty, low income, renters, old housing and no vehicle. **Risk** is high only when the grid is
-stressed and the people there are vulnerable.
+disability, poverty, low income, renters, old housing and no vehicle. **Risk** = stress x vulnerability. It is from
+0 to 1, and higher means more at risk. Risk is high only when the grid is stressed and the people there are vulnerable.
 """)
 
 with st.expander("What this page cannot do (please read)"):
