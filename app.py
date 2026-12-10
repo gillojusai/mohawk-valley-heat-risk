@@ -50,7 +50,7 @@ st.caption("Mohawk Valley region: Oneida, Herkimer and Otsego counties, New York
 if season_now:
     st.success("It is heat season (May to September). The live forecast is available.")
 else:
-    st.info("It is winter now. This tool is mainly for hot days (May to September), when air conditioners push the "
+    st.info("It is winter now. This tool is mainly for the hot season (May to September), when air conditioners push the "
             "electricity grid hard. So the live forecast is switched off. You can still see how it works on a past "
             "summer date below.")
 
@@ -306,8 +306,8 @@ with st.expander("What this page cannot do (please read)"):
   own temperature.
 - The model is trained on May to September only, so it shows nothing in the other months.
 - On tests with 2025 and 2026 (with real weather) the average error was about 28 MW for tomorrow (about 55 MW on the
-  hottest days) and about 37 MW for days 2 to 7 (about 69 MW on the hottest days). With forecast weather the errors are
-  larger, and the model is usually too low on the hottest days.
+  highest-use days, the top 10% of load days) and about 37 MW for days 2 to 7 (about 69 MW on the highest-use days).
+  With forecast weather the errors are larger, and the model is usually too low on the highest-use days.
 - Vulnerability shows who may have a harder time. It is **not** a count of sick people.
 - Seven tracts with no median income are not scored (about 4,400 people).
 """)
